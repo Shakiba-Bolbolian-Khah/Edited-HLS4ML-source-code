@@ -10,7 +10,7 @@ import numpy as np
 import yaml
 
 from hls4ml.backends import get_backend
-from hls4ml.model.layers import Conv1D, Conv2D, Conv2DBatchnorm, Dense
+from hls4ml.model.layers import LSTM, Conv1D, Conv2D, Conv2DBatchnorm, Dense
 from hls4ml.utils.fixed_point_utils import FixedPointEmulator, ceil_log2, uint_to_binary
 from hls4ml.writer.writers import Writer
 
@@ -48,6 +48,8 @@ class QuartusWriter(Writer):
             print_data(f)
 
     def get_max_reuse_factor(self, model):
+        # Unused since hls_component_ii was dropped from the emitted cpragmas (see 'insert
+        # cpragmas' below); kept so that change stays a one-line revert.
         max_rf = 0
         for layer in model.get_layers():
             rf = int(layer.get_attr('reuse_factor'))
@@ -79,6 +81,12 @@ class QuartusWriter(Writer):
         rf = int(layer.get_attr('reuse_factor', 1))
         weight_header = '#ifdef __INTELFPGA_COMPILER__\n'
 
+        # Shape of the matrix multiply this particular variable feeds. For every layer type
+        # hls4ml already handled, that is the layer's own n_in/n_out, which is what the
+        # block_factor below has always used.
+        mult_n_in = layer.get_attr('n_in')
+        mult_n_out = layer.get_attr('n_out')
+
         weight_size = 0
         if isinstance(layer, (Conv2D, Conv2DBatchnorm)):
             weight_size = (
@@ -91,11 +99,23 @@ class QuartusWriter(Writer):
             weight_size = layer.get_attr('impl_filt_width') * layer.get_attr('n_filt') * layer.get_attr('n_chan')
         elif isinstance(layer, (Dense)):
             weight_size = layer.get_attr('n_in') * layer.get_attr('n_out')
+        elif isinstance(layer, (LSTM)):
+            # An LSTM issues two independent dense_resource calls - one for the input-side matrix
+            # W (n_in x 4*n_out, reuse_factor) and one for the recurrent-side matrix RW
+            # (n_out x 4*n_out, recurrent_reuse_factor) - so a single layer-level shape and reuse
+            # factor cannot describe both. These are the same two shapes recurrent_templates.py
+            # puts into config{N}_x_mult and config{N}_h_mult, so the banking directives describe
+            # exactly the matmul each array is read by. The rule applied is Dense's, unchanged.
+            mult_n_out = 4 * layer.get_attr('n_out')
+            if var is layer.get_weights('recurrent_weight'):
+                mult_n_in = layer.get_attr('n_out')
+                rf = int(layer.get_attr('recurrent_reuse_factor', 1))
+            weight_size = mult_n_in * mult_n_out
 
         if rf == 1 or var.name[0] == 'b' or weight_size <= 2048 or (var.name[0] == 'w' and var.type.precision.width < 3):
             weight_header += 'hls_init_on_powerup\n'
         else:
-            block_factor = (layer.get_attr('n_in') * layer.get_attr('n_out')) / rf
+            block_factor = (mult_n_in * mult_n_out) / rf
             nbanks = int(2 ** np.ceil(np.log2(block_factor)) / 2)
             var_width = int(np.ceil(var.type.precision.width / 8))
             bwidth = self.next_pow2(var_width)
@@ -210,8 +230,19 @@ class QuartusWriter(Writer):
             elif '// hls-fpga-machine-learning insert cpragmas' in line:
                 newline = line
                 if io_type == 'io_parallel':
-                    newline += 'hls_max_concurrency(0)\n'
-                    newline += f'hls_component_ii({self.get_max_reuse_factor(model)})\n'
+                    # Upstream hls4ml emits hls_max_concurrency(0) (unlimited invocations in flight)
+                    # together with hls_component_ii(reuse_factor). For a feed-forward network that
+                    # is free, because the component latency is about equal to its II. For a
+                    # recurrent layer it is ruinous: the LSTM's latency is ~2 * n_timesteps * RF
+                    # while the forced II is RF, so the compiler keeps ~2 * n_timesteps (56 here)
+                    # inferences in flight and replicates every live value that many times. That
+                    # ratio does not depend on RF, which is why the Quartus fit came out at
+                    # 144-155% ALMs and ~1M registers at *every* reuse factor while DSP scaled
+                    # correctly (314 -> 83). Limiting concurrency to one inference removes the
+                    # replication; hls_component_ii is dropped with it, since a component that
+                    # runs one invocation at a time has II = latency by construction and forcing
+                    # a smaller II would contradict that.
+                    newline += 'hls_max_concurrency(1)\n'
                 clock_mhz = 1000 / (model.config.get_config_value('ClockPeriod'))
                 newline += f'hls_scheduler_target_fmax_mhz({np.ceil(clock_mhz).astype(int)})\n'
 
@@ -370,8 +401,19 @@ class QuartusWriter(Writer):
             elif '// hls-fpga-machine-learning insert cpragmas' in line:
                 newline = line
                 if io_type == 'io_parallel':
-                    newline += 'hls_max_concurrency(0)\n'
-                    newline += f'hls_component_ii({self.get_max_reuse_factor(model)})\n'
+                    # Upstream hls4ml emits hls_max_concurrency(0) (unlimited invocations in flight)
+                    # together with hls_component_ii(reuse_factor). For a feed-forward network that
+                    # is free, because the component latency is about equal to its II. For a
+                    # recurrent layer it is ruinous: the LSTM's latency is ~2 * n_timesteps * RF
+                    # while the forced II is RF, so the compiler keeps ~2 * n_timesteps (56 here)
+                    # inferences in flight and replicates every live value that many times. That
+                    # ratio does not depend on RF, which is why the Quartus fit came out at
+                    # 144-155% ALMs and ~1M registers at *every* reuse factor while DSP scaled
+                    # correctly (314 -> 83). Limiting concurrency to one inference removes the
+                    # replication; hls_component_ii is dropped with it, since a component that
+                    # runs one invocation at a time has II = latency by construction and forcing
+                    # a smaller II would contradict that.
+                    newline += 'hls_max_concurrency(1)\n'
                 clock_mhz = 1000 / (model.config.get_config_value('ClockPeriod'))
                 newline += f'hls_scheduler_target_fmax_mhz({np.ceil(clock_mhz).astype(int)})\n'
 

@@ -342,47 +342,52 @@ class QuartusBackend(FPGABackend):
     @layer_optimizer(LSTM)
     def init_lstm(self, layer):
         reuse_factor = layer.model.config.get_reuse_factor(layer)
-        layer.set_attr('recurrent_reuse_factor', reuse_factor)
+        # The two gate matmuls address different matrices, and hls4ml already carries a separate
+        # `recurrent_reuse_factor` attribute for the recurrent one - but the original code then
+        # overwrites it with the input-side ReuseFactor, so there is no way to set the two
+        # independently. That matters here: the recurrent matmul's n_in is the hidden size H, so
+        # tying it to ReuseFactor forces it onto dense_rf_gt as soon as ReuseFactor > H, and the
+        # input and recurrent IIs cannot be balanced against each other.
+        #
+        # `RecurrentReuseFactor` is honoured when the user set it. config_from_keras_model seeds
+        # the key with the attribute's default of 1 in every layer config, so a bare 1 cannot be
+        # distinguished from "not specified" and is treated as unset - it would otherwise
+        # silently fully unroll the recurrent matmul. RF 1 on the recurrent side is unreachable
+        # on this device anyway (H x 4H lanes), so nothing usable is lost.
+        requested_recurrent = layer.model.config.get_layer_config_value(layer, 'RecurrentReuseFactor')
+        recurrent_reuse_factor = reuse_factor if requested_recurrent in (None, 1) else requested_recurrent
+        layer.set_attr('recurrent_reuse_factor', recurrent_reuse_factor)
 
-        # We don't use RF yet
-        if True:  # layer.model.config.is_resource_strategy(layer): ... Quartus only supports Dense resource multiplication
-            n_in, n_out, n_in_recr, n_out_recr = self.get_layer_mult_size(layer)
-            self.set_closest_reuse_factor(layer, n_in, n_out)
-            self.set_closest_reuse_factor(layer, n_in_recr, n_out_recr, attribute='recurrent_reuse_factor')
-            layer.set_attr('strategy', 'resource')
+        # Dense multiplication properties (mirrors GRU). The per-matmul padding pairs
+        # (rfpad_x/bfpad_x, rfpad_h/bfpad_h) are computed by ApplyResourceStrategy, which is
+        # where Dense computes its own - this layer-level pair is the default it keeps.
+        layer.set_attr('rfpad', 0)
+        layer.set_attr('bfpad', 0)
 
-        # Split weights for easier storage in on-chip memory and implementation in HLS
-        weights_data = layer.weights['weight'].data
-        rec_weights_data = layer.weights['recurrent_weight'].data
-        bias_data = layer.weights['bias'].data
+        # Dense-resource multiplication (mirrors GRU): compute and validate RF for both the
+        # input-side (W) and recurrent-side (RW) gate matrix multiplications.
+        n_in, n_out, n_in_recr, n_out_recr = self.get_layer_mult_size(layer)
+        self.set_closest_reuse_factor(layer, n_in, n_out)
+        self.set_closest_reuse_factor(layer, n_in_recr, n_out_recr, attribute='recurrent_reuse_factor')
+        layer.set_attr('strategy', 'resource')
 
-        weight_types = ['i', 'f', 'c', 'o']
-        for i in range(0, 4):
-            layer.add_weights_variable(
-                name=f'weight_{weight_types[i]}',
-                var_name=f'kernel_{weight_types[i]}_{{index}}',
-                data=weights_data[
-                    0 : layer.get_attr('n_in'), i * layer.get_attr('n_out') : (i + 1) * layer.get_attr('n_out')
-                ],
-                quantizer=layer.get_attr('weight_quantizer'),
-                compression=None,
+        # The two matmuls have different shapes and therefore different sets of legal reuse
+        # factors, so a single requested value often resolves to two different ones. The warning
+        # printed by set_closest_reuse_factor names only the layer, not which side it adjusted,
+        # which is confusing here - state the resolved pair explicitly.
+        rf_x = layer.get_attr('reuse_factor')
+        rf_h = layer.get_attr('recurrent_reuse_factor')
+        if rf_x != reuse_factor or rf_h != recurrent_reuse_factor:
+            print(
+                f'  {layer.name}: requested ReuseFactor={reuse_factor} / '
+                f'RecurrentReuseFactor={recurrent_reuse_factor} resolved to '
+                f'input-side {rf_x} ({n_in}x{n_out}) and recurrent-side {rf_h} '
+                f'({n_in_recr}x{n_out_recr})'
             )
-            layer.add_weights_variable(
-                name=f'recurrent_weight_{weight_types[i]}',
-                var_name=f'recurrent_kernel_{weight_types[i]}_{{index}}',
-                data=rec_weights_data[
-                    0 : layer.get_attr('n_out'), i * layer.get_attr('n_out') : (i + 1) * layer.get_attr('n_out')
-                ],
-                quantizer=layer.get_attr('weight_quantizer'),
-                compression=None,
-            )
-            layer.add_weights_variable(
-                name=f'bias_{weight_types[i]}',
-                var_name=f'bias_{weight_types[i]}_{{index}}',
-                data=bias_data[i * layer.get_attr('n_out') : (i + 1) * (layer.get_attr('n_out'))],
-                quantizer=layer.get_attr('weight_quantizer'),
-                compression=None,
-            )
+
+        # NOTE: weight/recurrent_weight/bias stay as single concatenated arrays (gate order
+        # i, f, c, o) and are consumed directly by dense_resource in nnet_recurrent.h, so no
+        # per-gate splitting is done here (unlike earlier hls4ml versions).
 
     @layer_optimizer(SimpleRNN)
     def init_simple_rnn(self, layer):

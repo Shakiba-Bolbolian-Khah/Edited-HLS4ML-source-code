@@ -557,41 +557,51 @@ struct lstm_config {
     template <class x_T, class y_T, class config_T> using activation = nnet::activation::relu<x_T, y_T, config_T>;
 };
 
+// Computes the four LSTM gates (i, f, c, o) for one timestep. Both matrix-vector products (input-side
+// W and recurrent-side RW) are routed through dense_resource via CONFIG_T::mult_config_x/mult_config_h,
+// so CONFIG_T::reuse_factor / CONFIG_T::recurrent_reuse_factor are actually honoured (mirrors gru_cell()
+// above; previously this used fully-unrolled multiply_W/multiply_U, which ignored reuse factor entirely).
+// Gate order in W / RW / B is i, f, c, o, matching how the Python side concatenates the Keras kernel.
 template <class data_T, class res_T, typename CONFIG_T>
 void lstm_cell(data_T inputs[CONFIG_T::n_in], res_T hidden_state[CONFIG_T::n_out], res_T hidden_state_o[CONFIG_T::n_out],
                res_T cell_state[CONFIG_T::n_out], res_T cell_state_o[CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t WI[CONFIG_T::n_in * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t WF[CONFIG_T::n_in * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t WC[CONFIG_T::n_in * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t WO[CONFIG_T::n_in * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t RWI[CONFIG_T::n_out * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t RWF[CONFIG_T::n_out * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t RWC[CONFIG_T::n_out * CONFIG_T::n_out],
-               const typename CONFIG_T::weight_t RWO[CONFIG_T::n_out * CONFIG_T::n_out],
-               const typename CONFIG_T::bias_t BI[CONFIG_T::n_out], const typename CONFIG_T::bias_t BF[CONFIG_T::n_out],
-               const typename CONFIG_T::bias_t BC[CONFIG_T::n_out], const typename CONFIG_T::bias_t BO[CONFIG_T::n_out]) {
+               const typename CONFIG_T::weight_t W[4 * CONFIG_T::n_out * CONFIG_T::n_in],
+               const typename CONFIG_T::weight_t RW[4 * CONFIG_T::n_out * CONFIG_T::n_out],
+               const typename CONFIG_T::bias_t B[4 * CONFIG_T::n_out]) {
 
-    // Internals definitions
-    typename CONFIG_T::accum_t i_afterW[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t i_afterBias[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t c_afterW[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t c_afterBias[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t o_afterW[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t o_afterBias[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t f_afterW[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t f_afterBias[CONFIG_T::n_out] hls_register;
+    // Input-side contribution to all 4 gates: W * inputs + B
+    hls_register typename CONFIG_T::accum_t mat_mul_x_w[4 * CONFIG_T::n_out];
+    nnet::dense_resource<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::mult_config_x>(inputs, mat_mul_x_w, W, B);
 
-    // Hidden state Gate candidates, intermediate variables
-    typename CONFIG_T::accum_t i_hiddenCand[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t f_hiddenCand[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t c_hiddenCand[CONFIG_T::n_out] hls_register;
-    typename CONFIG_T::accum_t o_hiddenCand[CONFIG_T::n_out] hls_register;
+    // Recurrent-side contribution to all 4 gates: RW * hidden_state (Keras LSTM has no separate
+    // recurrent bias, so a zero bias vector is passed to dense_resource)
+    hls_register typename CONFIG_T::bias_t no_bias[4 * CONFIG_T::n_out];
+    #pragma unroll
+    for (int i = 0; i < 4 * CONFIG_T::n_out; i++) {
+        no_bias[i] = 0;
+    }
+    hls_register typename CONFIG_T::accum_t mat_mul_h_wr[4 * CONFIG_T::n_out];
+    nnet::dense_resource<res_T, typename CONFIG_T::accum_t, typename CONFIG_T::mult_config_h>(hidden_state, mat_mul_h_wr,
+                                                                                                RW, no_bias);
 
-    // After addition, intermediate variables
+    // Sum the two contributions, then split into the 4 gate pre-activations
+    hls_register typename CONFIG_T::accum_t afterAdd[4 * CONFIG_T::n_out];
+    #pragma unroll
+    for (int i = 0; i < 4 * CONFIG_T::n_out; i++) {
+        afterAdd[i] = mat_mul_x_w[i] + mat_mul_h_wr[i];
+    }
+
     typename CONFIG_T::accum_t i_afterAdd[CONFIG_T::n_out] hls_register;
     typename CONFIG_T::accum_t f_afterAdd[CONFIG_T::n_out] hls_register;
     typename CONFIG_T::accum_t c_afterAdd[CONFIG_T::n_out] hls_register;
     typename CONFIG_T::accum_t o_afterAdd[CONFIG_T::n_out] hls_register;
+    #pragma unroll
+    for (int i = 0; i < CONFIG_T::n_out; i++) {
+        i_afterAdd[i] = afterAdd[i];
+        f_afterAdd[i] = afterAdd[1 * CONFIG_T::n_out + i];
+        c_afterAdd[i] = afterAdd[2 * CONFIG_T::n_out + i];
+        o_afterAdd[i] = afterAdd[3 * CONFIG_T::n_out + i];
+    }
 
     // Gate outputs
     typename CONFIG_T::accum_t gate_i[CONFIG_T::n_out] hls_register;
@@ -606,64 +616,13 @@ void lstm_cell(data_T inputs[CONFIG_T::n_in], res_T hidden_state[CONFIG_T::n_out
     typename CONFIG_T::accum_t cell_act_multp[CONFIG_T::n_out] hls_register;
     typename CONFIG_T::accum_t cell_act_add[CONFIG_T::n_out] hls_register;
 
-    //-----------Gate I Calculations
-    // Weight multiplication
-    multiply_W<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_in, CONFIG_T::n_out>(
-        inputs, i_afterW, WI);
-
-    // Bias addition
-    add_bias<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, typename CONFIG_T::bias_t, CONFIG_T::n_out>(
-        i_afterW, i_afterBias, BI);
-
-    // Hidden Candidate
-    multiply_U<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_out>(hidden_state, i_hiddenCand,
-                                                                                                 RWI);
-
-    // Vector addition
-    add_vectors<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, CONFIG_T::n_out>(i_afterBias, i_hiddenCand,
-                                                                                         i_afterAdd);
-
     // Activation
     CONFIG_T::template activation_recr<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t,
                                        typename CONFIG_T::ACT_CONFIG_RECURRENT_T>::activation(i_afterAdd, gate_i);
 
-    //-----------Gate F Calculations
-    // Weight multiplication
-    multiply_W<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_in, CONFIG_T::n_out>(
-        inputs, f_afterW, WF);
-
-    // Bias addition
-    add_bias<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, typename CONFIG_T::bias_t, CONFIG_T::n_out>(
-        f_afterW, f_afterBias, BF);
-
-    // Hidden Candidate
-    multiply_U<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_out>(hidden_state, f_hiddenCand,
-                                                                                                 RWF);
-
-    // Vector addition
-    add_vectors<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, CONFIG_T::n_out>(f_afterBias, f_hiddenCand,
-                                                                                         f_afterAdd);
-
     // Activation
     CONFIG_T::template activation_recr<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t,
                                        typename CONFIG_T::ACT_CONFIG_RECURRENT_T>::activation(f_afterAdd, gate_f);
-
-    //-----------Gate C Calculations
-    // Weight multiplication
-    multiply_W<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_in, CONFIG_T::n_out>(
-        inputs, c_afterW, WC);
-
-    // Bias addition
-    add_bias<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, typename CONFIG_T::bias_t, CONFIG_T::n_out>(
-        c_afterW, c_afterBias, BC);
-
-    // Hidden Candidate
-    multiply_U<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_out>(hidden_state, c_hiddenCand,
-                                                                                                 RWC);
-
-    // Vector addition
-    add_vectors<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, CONFIG_T::n_out>(c_afterBias, c_hiddenCand,
-                                                                                         c_afterAdd);
 
     // Activation
     CONFIG_T::template activation<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t,
@@ -672,23 +631,6 @@ void lstm_cell(data_T inputs[CONFIG_T::n_in], res_T hidden_state[CONFIG_T::n_out
     //-----------gate I and C multiply
     // Vector multiplication
     multiply_vectors<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, CONFIG_T::n_out>(gate_i, gate_c, gate_ic);
-
-    //-----------Gate O Calculations
-    // Weight multiplication
-    multiply_W<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_in, CONFIG_T::n_out>(
-        inputs, o_afterW, WO);
-
-    // Bias addition
-    add_bias<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, typename CONFIG_T::bias_t, CONFIG_T::n_out>(
-        o_afterW, o_afterBias, BO);
-
-    // Hidden Candidate
-    multiply_U<data_T, typename CONFIG_T::accum_t, typename CONFIG_T::weight_t, CONFIG_T::n_out>(hidden_state, o_hiddenCand,
-                                                                                                 RWO);
-
-    // Vector addition
-    add_vectors<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t, CONFIG_T::n_out>(o_afterBias, o_hiddenCand,
-                                                                                         o_afterAdd);
 
     // Activation
     CONFIG_T::template activation_recr<typename CONFIG_T::accum_t, typename CONFIG_T::accum_t,
@@ -720,19 +662,15 @@ OUTPUT_WRITE_LOOP:
 
 template <class data_T, class res_T, class CONFIG_T>
 void lstm(data_T data[CONFIG_T::n_timesteps * CONFIG_T::n_in], res_T res[CONFIG_T::n_outputs * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WI[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WF[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WC[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WO[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWI[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWF[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWC[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWO[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::bias_t BI[CONFIG_T::n_out], const typename CONFIG_T::bias_t BF[CONFIG_T::n_out],
-          const typename CONFIG_T::bias_t BC[CONFIG_T::n_out], const typename CONFIG_T::bias_t BO[CONFIG_T::n_out]) {
-    res_T hidden_state[CONFIG_T::n_out][CONFIG_T::n_timesteps + 1] hls_register;
+          const typename CONFIG_T::weight_t W[4 * CONFIG_T::n_out * CONFIG_T::n_in],
+          const typename CONFIG_T::weight_t RW[4 * CONFIG_T::n_out * CONFIG_T::n_out],
+          const typename CONFIG_T::bias_t B[4 * CONFIG_T::n_out]) {
+    // Rolling state only, updated in place each timestep — no [n_timesteps + 1] history.
+    // The history arrays were written every timestep and, for return_sequences == false,
+    // never read: H * (N + 1) dead registers per array. gru() above and the Vivado backend's
+    // lstm_static/lstm_stack both keep rolling state; return_sequences == true writes res
+    // per timestep exactly as gru() does.
     res_T hidden_state_temp[CONFIG_T::n_out] hls_register;
-    res_T cell_state[CONFIG_T::n_out][CONFIG_T::n_timesteps + 1] hls_register;
     res_T cell_state_temp[CONFIG_T::n_out] hls_register;
     res_T h[CONFIG_T::n_out] hls_register;
     res_T c[CONFIG_T::n_out] hls_register;
@@ -742,8 +680,8 @@ void lstm(data_T data[CONFIG_T::n_timesteps * CONFIG_T::n_in], res_T res[CONFIG_
 INIT_LOOP:
     #pragma unroll
     for (int x = 0; x < CONFIG_T::n_out; x++) {
-        hidden_state[x][0] = 0;
-        cell_state[x][0] = 0;
+        hidden_state_temp[x] = 0;
+        cell_state_temp[x] = 0;
     }
 
     // Input dimension
@@ -754,38 +692,29 @@ INIT_LOOP:
             in[x] = data[x + i * CONFIG_T::n_in];
         }
 
-        // Hidden state at current time step
+        // Do LSTM
+        lstm_cell<data_T, res_T, CONFIG_T>(in, hidden_state_temp, h, cell_state_temp, c, W, RW, B);
+
+        // Carry state into the next timestep
         #pragma unroll
         for (int x = 0; x < CONFIG_T::n_out; x++) {
-            hidden_state_temp[x] = hidden_state[x][i];
-            cell_state_temp[x] = cell_state[x][i];
+            hidden_state_temp[x] = h[x];
+            cell_state_temp[x] = c[x];
         }
 
-        // Do LSTM
-        lstm_cell<data_T, res_T, CONFIG_T>(in, hidden_state_temp, h, cell_state_temp, c, WI, WF, WC, WO, RWI, RWF, RWC, RWO,
-                                           BI, BF, BC, BO);
-
-        // Write result
-        #pragma unroll
-        for (int x = 0; x < CONFIG_T::n_out; x++) {
-            hidden_state[x][i + 1] = h[x];
-            cell_state[x][i + 1] = c[x];
+        if (CONFIG_T::return_sequences) {
+            #pragma unroll
+            for (int x = 0; x < CONFIG_T::n_out; x++) {
+                res[i * CONFIG_T::n_out + x] = h[x];
+            }
         }
     }
 
-    if (CONFIG_T::return_sequences == 0) {
+    if (!CONFIG_T::return_sequences) {
         // Output when return_sequences is false
         #pragma unroll
         for (int x = 0; x < CONFIG_T::n_out; x++) {
-            res[x] = hidden_state[x][CONFIG_T::n_timesteps];
-        }
-    } else {
-        // Output when return_sequences is true
-        #pragma unroll
-        for (int x = 0; x < CONFIG_T::n_timesteps; x++) {
-            for (int h = 0; h < CONFIG_T::n_out; h++) {
-                res[x * CONFIG_T::n_out + h] = hidden_state[h][x + 1];
-            }
+            res[x] = hidden_state_temp[x];
         }
     }
 }
@@ -793,30 +722,23 @@ INIT_LOOP:
 template <class data_T, class h_T, class s_T, class res_T, class CONFIG_T>
 void lstm(data_T data[CONFIG_T::n_timesteps * CONFIG_T::n_in], h_T hidden_state_initial[CONFIG_T::n_out],
           s_T cell_state_initial[CONFIG_T::n_out], res_T res[CONFIG_T::n_outputs * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WI[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WF[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WC[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t WO[CONFIG_T::n_in * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWI[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWF[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWC[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::weight_t RWO[CONFIG_T::n_out * CONFIG_T::n_out],
-          const typename CONFIG_T::bias_t BI[CONFIG_T::n_out], const typename CONFIG_T::bias_t BF[CONFIG_T::n_out],
-          const typename CONFIG_T::bias_t BC[CONFIG_T::n_out], const typename CONFIG_T::bias_t BO[CONFIG_T::n_out]) {
-    h_T hidden_state[CONFIG_T::n_out][CONFIG_T::n_timesteps + 1] hls_register;
+          const typename CONFIG_T::weight_t W[4 * CONFIG_T::n_out * CONFIG_T::n_in],
+          const typename CONFIG_T::weight_t RW[4 * CONFIG_T::n_out * CONFIG_T::n_out],
+          const typename CONFIG_T::bias_t B[4 * CONFIG_T::n_out]) {
+    // Rolling state only — same change as the primary lstm() overload above; the state is
+    // seeded from the caller's initial vectors instead of zero.
     h_T hidden_state_temp[CONFIG_T::n_out] hls_register;
-    s_T cell_state[CONFIG_T::n_out][CONFIG_T::n_timesteps + 1] hls_register;
     s_T cell_state_temp[CONFIG_T::n_out] hls_register;
     h_T h[CONFIG_T::n_out] hls_register;
     s_T c[CONFIG_T::n_out] hls_register;
     data_T in[CONFIG_T::n_in] hls_register;
 
-// Set initially hidden state (output) to zero
+// Set initial hidden and cell state from the caller
 INIT_LOOP:
     #pragma unroll
     for (int x = 0; x < CONFIG_T::n_out; x++) {
-        hidden_state[x][0] = hidden_state_initial[x];
-        cell_state[x][0] = cell_state_initial[x];
+        hidden_state_temp[x] = hidden_state_initial[x];
+        cell_state_temp[x] = cell_state_initial[x];
     }
 
     // Input dimension
@@ -827,38 +749,29 @@ INIT_LOOP:
             in[x] = data[x + i * CONFIG_T::n_in];
         }
 
-        // Hidden state at current time step
+        // Do LSTM
+        lstm_cell<data_T, res_T, CONFIG_T>(in, hidden_state_temp, h, cell_state_temp, c, W, RW, B);
+
+        // Carry state into the next timestep
         #pragma unroll
         for (int x = 0; x < CONFIG_T::n_out; x++) {
-            hidden_state_temp[x] = hidden_state[x][i];
-            cell_state_temp[x] = cell_state[x][i];
+            hidden_state_temp[x] = h[x];
+            cell_state_temp[x] = c[x];
         }
 
-        // Do LSTM
-        lstm_cell<data_T, res_T, CONFIG_T>(in, hidden_state_temp, h, cell_state_temp, c, WI, WF, WC, WO, RWI, RWF, RWC, RWO,
-                                           BI, BF, BC, BO);
-
-        // Write result
-        #pragma unroll
-        for (int x = 0; x < CONFIG_T::n_out; x++) {
-            hidden_state[x][i + 1] = h[x];
-            cell_state[x][i + 1] = c[x];
+        if (CONFIG_T::return_sequences) {
+            #pragma unroll
+            for (int x = 0; x < CONFIG_T::n_out; x++) {
+                res[i * CONFIG_T::n_out + x] = h[x];
+            }
         }
     }
 
-    if (CONFIG_T::return_sequences == 0) {
+    if (!CONFIG_T::return_sequences) {
         // Output when return_sequences is false
         #pragma unroll
         for (int x = 0; x < CONFIG_T::n_out; x++) {
-            res[x] = hidden_state[x][CONFIG_T::n_timesteps];
-        }
-    } else {
-        // Output when return_sequences is true
-        #pragma unroll
-        for (int x = 0; x < CONFIG_T::n_timesteps; x++) {
-            for (int h = 0; h < CONFIG_T::n_out; h++) {
-                res[x * CONFIG_T::n_out + h] = hidden_state[h][x + 1];
-            }
+            res[x] = hidden_state_temp[x];
         }
     }
 }

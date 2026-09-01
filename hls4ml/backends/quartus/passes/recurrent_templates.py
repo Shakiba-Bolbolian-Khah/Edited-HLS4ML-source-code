@@ -172,6 +172,9 @@ lstm_config_template = """struct config{index} : nnet::lstm_config {{
     typedef {weight_t.name} weight_t;
     typedef {bias_t.name} bias_t;
 
+    typedef {config_mult_x} mult_config_x;
+    typedef {config_mult_h} mult_config_h;
+
     typedef {act_t} ACT_CONFIG_T;
     template<class x_T, class y_T, class config_T>
     using activation = nnet::activation::{activation}<x_T, y_T, config_T>;
@@ -184,9 +187,10 @@ lstm_config_template = """struct config{index} : nnet::lstm_config {{
     static const bool store_weights_in_bram = false;
 }};\n"""
 
-lstm_function_template = 'nnet::lstm<{input_t}, {output_t}, {config}>({input}, {output}, {weights});'
+lstm_function_template = 'nnet::lstm<{input_t}, {output_t}, {config}>({input}, {output}, {w}, {wr}, {b});'
 lstm_function_initial_state_template = (
-    'nnet::lstm<{input_t}, {input2_t}, {input3_t}, {output_t}, {config}>({input}, {input2}, {input3}, {output}, {weights});'
+    'nnet::lstm<{input_t}, {input2_t}, {input3_t}, {output_t}, {config}>'
+    '({input}, {input2}, {input3}, {output}, {w}, {wr}, {b});'
 )
 
 
@@ -196,14 +200,19 @@ class LSTMConfigTemplate(LayerConfigTemplate):
         self.template = lstm_config_template
         self.act_template = activ_config_template
         self.recr_act_template = activ_config_template
+        self.mult_x_template = recr_mult_config_template
+        self.mult_h_template = recr_mult_config_template
 
     def format(self, node):
+        # Gate order is i, f, c, o (matches Keras LSTM kernel splitting convention)
         lstm_params = self._default_config_params(node)
         lstm_params['n_in'] = node.get_attr('n_in')
         lstm_params['n_out'] = node.get_attr('n_out')
         lstm_params['n_outputs'] = node.get_attr('n_timesteps') if node.get_attr('return_sequences', False) else '1'
 
         lstm_params['return_sequences'] = str(node.get_attr('return_sequences')).lower()
+        lstm_params['config_mult_x'] = f'config{node.index}_x_mult'
+        lstm_params['config_mult_h'] = f'config{node.index}_h_mult'
         lstm_params['act_t'] = '{}_config{}'.format(node.get_attr('activation'), str(node.index) + '_act')
         lstm_params['act_recurrent_t'] = '{}_config{}'.format(
             node.get_attr('recurrent_activation'), str(node.index) + '_rec_act'
@@ -222,7 +231,35 @@ class LSTMConfigTemplate(LayerConfigTemplate):
         recr_act_params['index'] = str(node.index) + '_rec_act'
         recr_act_config = self.recr_act_template.format(**recr_act_params)
 
-        return act_config + '\n' + recr_act_config + '\n' + lstm_config
+        # Multiplication config for the input-side matmul: W -> 4 gates (i, f, c, o), reuse_factor
+        mult_params_x = self._default_config_params(node)
+        mult_params_x['n_in'] = node.get_attr('n_in')
+        mult_params_x['n_out'] = str(node.get_attr('n_out')) + ' * 4'
+        mult_params_x['product_type'] = get_backend('quartus').product_type(
+            node.get_input_variable().type.precision, node.get_weights('weight').type.precision
+        )
+        mult_params_x['index'] = str(node.index) + '_x'
+        # Per-matmul power-of-two padding (init_lstm). _default_config_params supplies the
+        # layer-level rfpad/bfpad, which is a single pair and would otherwise apply the input
+        # side's padding to the recurrent config as well.
+        mult_params_x['rfpad'] = node.get_attr('rfpad_x', 0)
+        mult_params_x['bfpad'] = node.get_attr('bfpad_x', 0)
+        mult_config_x = self.mult_x_template.format(**mult_params_x)
+
+        # Multiplication config for the recurrent-side matmul: RW -> 4 gates, recurrent_reuse_factor
+        mult_params_h = self._default_config_params(node)
+        mult_params_h['n_in'] = node.get_attr('n_out')
+        mult_params_h['n_out'] = str(node.get_attr('n_out')) + ' * 4'
+        mult_params_h['reuse'] = node.get_attr('recurrent_reuse_factor')
+        mult_params_h['product_type'] = get_backend('quartus').product_type(
+            node.get_input_variable().type.precision, node.get_weights('recurrent_weight').type.precision
+        )
+        mult_params_h['index'] = str(node.index) + '_h'
+        mult_params_h['rfpad'] = node.get_attr('rfpad_h', 0)
+        mult_params_h['bfpad'] = node.get_attr('bfpad_h', 0)
+        mult_config_h = self.mult_h_template.format(**mult_params_h)
+
+        return mult_config_x + '\n' + mult_config_h + '\n' + act_config + '\n' + recr_act_config + '\n' + lstm_config
 
 
 class LSTMFunctionTemplate(FunctionCallTemplate):
@@ -238,14 +275,9 @@ class LSTMFunctionTemplate(FunctionCallTemplate):
             params['input3'] = node.get_input_variable(node.inputs[2]).name
             params['input3_t'] = node.get_input_variable(node.inputs[2]).type.name
 
-        types = ['i', 'f', 'c', 'o']
-        params['weights'] = ''
-        for t in types:
-            params['weights'] += f'kernel_{t}_{str(node.index)},'
-        for t in types:
-            params['weights'] += f'recurrent_kernel_{t}_{str(node.index)},'
-        for t in types:
-            params['weights'] += 'bias_{}_{}{}'.format(t, str(node.index), ',' if t != 'o' else '')
+        params['w'] = node.get_weights('weight').name
+        params['wr'] = node.get_weights('recurrent_weight').name
+        params['b'] = node.get_weights('bias').name
 
         if params['pass_initial_states'] == 'true':
             template = lstm_function_initial_state_template

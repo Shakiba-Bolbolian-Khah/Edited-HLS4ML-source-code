@@ -65,11 +65,43 @@ class ApplyResourceStrategy(OptimizerPass):
             node.weights['weight'].data = np.transpose(node.weights['weight'].data)
             node.weights['recurrent_weight'].data = np.transpose(node.weights['recurrent_weight'].data)
 
-            for weight_type in ['i', 'f', 'c', 'o']:
-                node.weights[f'weight_{weight_type}'].data = np.transpose(node.weights[f'weight_{weight_type}'].data)
-                node.weights[f'recurrent_weight_{weight_type}'].data = np.transpose(
-                    node.weights[f'recurrent_weight_{weight_type}'].data
-                )
+            # Power-of-two padding, the same the Dense branch above performs, applied per matmul:
+            # `weight` feeds n_in x 4*n_out at reuse_factor, `recurrent_weight` feeds
+            # n_out x 4*n_out at recurrent_reuse_factor, so one layer-level pair cannot describe
+            # both. Both dense kernels index the weights as `ir + reuse_factor_rounded * im`;
+            # rounding that stride up to a power of two is what lets the memory's bank select be
+            # a slice of the address bits rather than a decode network. Dense never emits its
+            # banking directives without this padding - the recurrent path had the banking
+            # (quartus_writer.print_array_to_cpp) but not the padding, leaving a
+            # non-power-of-two stride wherever the resolved reuse factor is not a power of two.
+            # A zero pad means the reuse factor already was one, and the array is left untouched.
+            for weight_name, suffix, mult_n_in, rf_attr in (
+                ('weight', 'x', node.get_attr('n_in'), 'reuse_factor'),
+                ('recurrent_weight', 'h', node.get_attr('n_out'), 'recurrent_reuse_factor'),
+            ):
+                rf = node.get_attr(rf_attr)
+                mult_n_out = 4 * node.get_attr('n_out')
+                bf = int((mult_n_in * mult_n_out) / rf)
+                rf_rounded = int(pow(2, np.ceil(np.log2(rf))))
+                bf_rounded = int(pow(2, np.ceil(np.log2(bf))))
+
+                node.set_attr(f'rfpad_{suffix}', 0)
+                node.set_attr(f'bfpad_{suffix}', 0)
+                if not (mult_n_in * mult_n_out > 2048 and rf_rounded != rf):
+                    continue
+                node.set_attr(f'rfpad_{suffix}', rf_rounded - rf)
+                node.set_attr(f'bfpad_{suffix}', bf_rounded - bf)
+
+                data = np.asarray(node.weights[weight_name].data).flatten()
+                temp = np.empty([bf_rounded, rf_rounded])
+                for i in range(rf_rounded):
+                    for j in range(bf_rounded):
+                        if i < rf and j < bf:
+                            temp[j][i] = data[i + rf * j]
+                        else:
+                            temp[j][i] = 0
+                node.weights[weight_name].data = temp.flatten()
+                node.weights[weight_name].data_length = node.weights[weight_name].data.size
 
         else:
             raise Exception(f'Unexpected layer {node.class_name} with resource strategy')
